@@ -143,8 +143,17 @@ impl Edn {
   pub const FALSE: Edn = Edn::Bool(false);
 
   /// Convert an EDN value into a Cirru AST node.
+  ///
+  /// Uses backward-compatible per-byte `(buf 01 ff ...)` encoding for `Edn::Buffer`
+  /// so `<= 0.8.2` readers can decode the output without changes.
   pub fn cirru(&self) -> Cirru {
-    assemble_cirru_node(self)
+    assemble_cirru_node(self, false)
+  }
+
+  /// Convert an EDN value into a Cirru AST node using compact single-leaf hex
+  /// encoding (`(buf 01ffa2)`) for non-empty `Edn::Buffer` values.
+  pub fn cirru_compact(&self) -> Cirru {
+    assemble_cirru_node(self, true)
   }
 }
 
@@ -509,54 +518,99 @@ fn extract_cirru_edn_with_path(node: &Cirru, path: Vec<usize>) -> EdnResult<Edn>
               }
             }
             "buf" => {
-              let mut ys: Vec<u8> = Vec::with_capacity(xs.len() - 1);
+              let mut items: Vec<(usize, &Cirru)> = Vec::with_capacity(xs.len() - 1);
               for (i, x) in xs.iter().enumerate().skip(1) {
-                if is_comment(x) {
-                  continue;
+                if !is_comment(x) {
+                  items.push((i, x));
                 }
-                let mut child_path = path.clone();
-                child_path.push(i);
-                match x {
-                  Cirru::Leaf(y) => {
-                    if y.len() == 2 {
-                      match hex::decode(&(**y)) {
-                        Ok(b) => {
-                          if b.len() == 1 {
-                            ys.push(b[0])
-                          } else {
+              }
+              match items.as_slice() {
+                [] => Ok(Edn::Buffer(vec![])),
+                [(i, x)] => {
+                  let mut child_path = path.clone();
+                  child_path.push(*i);
+                  match x {
+                    Cirru::Leaf(y) => {
+                      let hex_str = match y.strip_prefix('|') {
+                        Some(stripped) => {
+                          if stripped.is_empty() {
+                            return Ok(Edn::Buffer(vec![]));
+                          }
+                          stripped
+                        }
+                        None => {
+                          if y.is_empty() {
                             return Err(EdnError::value(
-                              format!("hex for buffer might be too large, got: {b:?}"),
+                              "expected non-empty even-length hex string in buffer, got empty leaf",
                               child_path,
                               Some(node),
                             ));
                           }
+                          &**y
                         }
-                        Err(e) => {
+                      };
+                      if hex_str.len() % 2 != 0 {
+                        return Err(EdnError::value(
+                          format!("expected even-length hex string in buffer, got: {y}"),
+                          child_path,
+                          Some(node),
+                        ));
+                      }
+                      match hex::decode(hex_str) {
+                        Ok(bytes) => Ok(Edn::Buffer(bytes)),
+                        Err(e) => Err(EdnError::value(
+                          format!("invalid hex string in buffer, got: {y} {e}"),
+                          child_path,
+                          Some(node),
+                        )),
+                      }
+                    }
+                    _ => Err(EdnError::value(
+                      format!("expected hex string in buffer, got: {x}"),
+                      child_path,
+                      Some(node),
+                    )),
+                  }
+                }
+                many => {
+                  let mut ys: Vec<u8> = Vec::with_capacity(many.len());
+                  let mut byte = [0u8; 1];
+                  for &(i, x) in many {
+                    let mut child_path = path.clone();
+                    child_path.push(i);
+                    match x {
+                      Cirru::Leaf(y) => {
+                        if y.len() == 2 {
+                          match hex::decode_to_slice(y.as_bytes(), &mut byte) {
+                            Ok(()) => ys.push(byte[0]),
+                            Err(e) => {
+                              return Err(EdnError::value(
+                                format!("expected length 2 hex string in buffer, got: {y} {e}"),
+                                child_path,
+                                Some(node),
+                              ));
+                            }
+                          }
+                        } else {
                           return Err(EdnError::value(
-                            format!("expected length 2 hex string in buffer, got: {y} {e}"),
+                            format!("expected length 2 hex string in buffer, got: {y}"),
                             child_path,
                             Some(node),
                           ));
                         }
                       }
-                    } else {
-                      return Err(EdnError::value(
-                        format!("expected length 2 hex string in buffer, got: {y}"),
-                        child_path,
-                        Some(node),
-                      ));
+                      _ => {
+                        return Err(EdnError::value(
+                          format!("expected hex string in buffer, got: {x}"),
+                          child_path,
+                          Some(node),
+                        ));
+                      }
                     }
                   }
-                  _ => {
-                    return Err(EdnError::value(
-                      format!("expected hex string in buffer, got: {x}"),
-                      child_path,
-                      Some(node),
-                    ));
-                  }
+                  Ok(Edn::Buffer(ys))
                 }
               }
-              Ok(Edn::Buffer(ys))
             }
             "atom" => {
               if xs.len() == 2 {
@@ -607,7 +661,16 @@ fn extract_symbol_name(node: &Cirru, path: Vec<usize>) -> EdnResult<Arc<str>> {
   }
 }
 
-fn assemble_cirru_node(data: &Edn) -> Cirru {
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn byte_to_hex_str(b: u8, buf: &mut [u8; 2]) -> &str {
+  buf[0] = HEX_LOWER[(b >> 4) as usize];
+  buf[1] = HEX_LOWER[(b & 0x0f) as usize];
+  std::str::from_utf8(buf).expect("HEX_LOWER only contains ASCII bytes")
+}
+
+fn assemble_cirru_node(data: &Edn, compact_buffer: bool) -> Cirru {
   match data {
     Edn::Nil => "nil".into(),
     Edn::Bool(v) => v.to_string().as_str().into(),
@@ -620,7 +683,7 @@ fn assemble_cirru_node(data: &Edn) -> Cirru {
       let mut ys: Vec<Cirru> = Vec::with_capacity(xs.len() + 1);
       ys.push("[]".into());
       for x in xs {
-        ys.push(assemble_cirru_node(x));
+        ys.push(assemble_cirru_node(x, compact_buffer));
       }
       Cirru::List(ys)
     }
@@ -630,7 +693,7 @@ fn assemble_cirru_node(data: &Edn) -> Cirru {
       let mut items = xs.0.iter().collect::<Vec<_>>();
       items.sort();
       for x in items {
-        ys.push(assemble_cirru_node(x));
+        ys.push(assemble_cirru_node(x, compact_buffer));
       }
       Cirru::List(ys)
     }
@@ -648,7 +711,10 @@ fn assemble_cirru_node(data: &Edn) -> Cirru {
         }
       });
       for (k, v) in items {
-        ys.push(Cirru::List(vec![assemble_cirru_node(k), assemble_cirru_node(v)]))
+        ys.push(Cirru::List(vec![
+          assemble_cirru_node(k, compact_buffer),
+          assemble_cirru_node(v, compact_buffer),
+        ]))
       }
       Cirru::List(ys)
     }
@@ -666,7 +732,7 @@ fn assemble_cirru_node(data: &Edn) -> Cirru {
         let v = &entry.1;
         ys.push(Cirru::List(vec![
           format!(":{}", entry.0).as_str().into(),
-          assemble_cirru_node(v),
+          assemble_cirru_node(v, compact_buffer),
         ]));
       }
 
@@ -687,21 +753,30 @@ fn assemble_cirru_node(data: &Edn) -> Cirru {
         vec!["::".into(), format!("'{variant}").as_str().into()]
       };
       for item in extra {
-        ys.push(assemble_cirru_node(item))
+        ys.push(assemble_cirru_node(item, compact_buffer))
       }
       Cirru::List(ys)
     }
     Edn::Buffer(buf) => {
-      let mut ys: Vec<Cirru> = Vec::with_capacity(buf.len() + 1);
-      ys.push("buf".into());
-      for b in buf {
-        ys.push(hex::encode(vec![b.to_owned()]).as_str().into());
+      if compact_buffer {
+        if buf.is_empty() {
+          Cirru::List(vec!["buf".into()])
+        } else {
+          Cirru::List(vec!["buf".into(), hex::encode(buf).as_str().into()])
+        }
+      } else {
+        let mut ys: Vec<Cirru> = Vec::with_capacity(buf.len() + 1);
+        ys.push("buf".into());
+        let mut hex_buf = [0u8; 2];
+        for &b in buf {
+          ys.push(byte_to_hex_str(b, &mut hex_buf).into());
+        }
+        Cirru::List(ys)
       }
-      Cirru::List(ys)
     }
     Edn::AnyRef(..) => unreachable!("AnyRef is not serializable"),
     Edn::Atom(v) => {
-      let ys = vec!["atom".into(), assemble_cirru_node(v)];
+      let ys = vec!["atom".into(), assemble_cirru_node(v, compact_buffer)];
       Cirru::List(ys)
     }
   }
@@ -753,6 +828,18 @@ fn assemble_cirru_node(data: &Edn) -> Cirru {
 /// - Inline formatting produces more compact output, while multiline formatting is more readable
 pub fn format(data: &Edn, use_inline: bool) -> Result<String, String> {
   match data.cirru() {
+    Cirru::Leaf(s) => cirru_parser::format(&[vec!["do", &*s].into()], use_inline.into()),
+    Cirru::List(xs) => cirru_parser::format(&[(Cirru::List(xs))], use_inline.into()),
+  }
+}
+
+/// Generate formatted string from Edn data using compact single-leaf hex
+/// encoding (`(buf 01ffa2)`) for non-empty `Edn::Buffer` values.
+///
+/// Output produced by this function requires `cirru_edn >= 0.8.3` to decode
+/// buffers with more than one byte.
+pub fn format_compact(data: &Edn, use_inline: bool) -> Result<String, String> {
+  match data.cirru_compact() {
     Cirru::Leaf(s) => cirru_parser::format(&[vec!["do", &*s].into()], use_inline.into()),
     Cirru::List(xs) => cirru_parser::format(&[(Cirru::List(xs))], use_inline.into()),
   }

@@ -285,16 +285,6 @@ impl From<&str> for EdnError {
   }
 }
 
-#[cfg(test)]
-mod tests {
-  use super::format_path;
-
-  #[test]
-  fn formats_paths_with_at_and_dot_separators() {
-    assert_eq!(format_path(&[1, 2, 3, 4]), "@1.2.3.4");
-  }
-}
-
 // Convert from cirru_parser errors
 impl From<cirru_parser::CirruError> for EdnError {
   fn from(err: cirru_parser::CirruError) -> Self {
@@ -304,3 +294,13 @@ impl From<cirru_parser::CirruError> for EdnError {
 
 /// Result type for EDN operations
 pub type EdnResult<T> = Result<T, EdnError>;
+
+#[cfg(test)]
+mod tests {
+  use super::format_path;
+
+  #[test]
+  fn formats_paths_with_at_and_dot_separators() {
+    assert_eq!(format_path(&[1, 2, 3, 4]), "@1.2.3.4");
+  }
+}
