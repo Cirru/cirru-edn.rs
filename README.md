@@ -268,6 +268,20 @@ extra format for holding buffer, which is internally `Vec<u8>`:
 buf 00 01 f1 11
 ```
 
+Starting in `0.8.3`, the parser also accepts compact single-leaf hex buffers (`(buf 0001f111)`, `(buf |0001f111)`, and empty `(buf)` / `(buf |)`). Default `format()` and `Display` keep emitting `(buf 00 01 f1 11)` for compatibility with `<= 0.8.2` readers; use `format_compact()` / `Edn::cirru_compact()` to opt into compact single-leaf output.
+
+#### Exact 64-Bit Safe Integer Helpers (`0.8.3+`)
+
+Because `Edn::Number` stores IEEE-754 `f64` in `0.8.x`, integers outside `-(2^53 - 1)..=(2^53 - 1)` lose precision if cast directly. Use `Edn::from_i64_exact` / `Edn::read_i64_exact` (and `from_u64_exact` / `read_u64_exact`) to fail explicitly at the safe integer boundary instead of silently rounding.
+
+#### `0.9.0` Roadmap & Migration Boundary
+
+The `0.8.x` series preserves `enum Edn` variant signatures for full compatibility with downstream native FFI crates (`calcit_native_ffi`, `calcit-bindgen`, `caps`, and existing dylibs). Planned breaking changes deferred to `0.9.0`:
+
+- Split `Edn::Number(f64)` into distinct `Int(i64)` and `Float(f64)` variants for full 64-bit integer precision.
+- Separate runtime `AnyRef` handles from pure serializable EDN data.
+- Switch default `Buffer` serialization to compact single-leaf hex once the ecosystem has migrated to `>= 0.8.3`.
+
 atom, which translates to a reference to a value:
 
 ```cirru

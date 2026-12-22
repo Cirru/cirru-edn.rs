@@ -193,8 +193,7 @@ impl fmt::Display for Edn {
       Self::Buffer(buf) => {
         f.write_str("(buf")?;
         for b in buf {
-          f.write_str(" ")?;
-          f.write_str(&hex::encode(vec![*b]))?;
+          write!(f, " {b:02x}")?;
         }
         f.write_str(")")
       }
@@ -218,6 +217,19 @@ fn is_simple_token(tok: &str) -> bool {
   true
 }
 
+/// Return canonical IEEE-754 bits for `f64` so `Hash` and `Eq` stay consistent:
+/// both `-0.0` and `+0.0` map to `0u64`, and all NaN payloads map to a single canonical bit pattern.
+#[inline]
+fn canonical_f64_bits(n: f64) -> u64 {
+  if n == 0.0 {
+    0u64
+  } else if n.is_nan() {
+    f64::NAN.to_bits()
+  } else {
+    n.to_bits()
+  }
+}
+
 impl Hash for Edn {
   fn hash<H>(&self, _state: &mut H)
   where
@@ -231,7 +243,7 @@ impl Hash for Edn {
       }
       Self::Number(n) => {
         "number:".hash(_state);
-        (*n as usize).hash(_state) // TODO inaccurate solution
+        canonical_f64_bits(*n).hash(_state);
       }
       Self::Symbol(s) => {
         "symbol:".hash(_state);
@@ -311,15 +323,20 @@ impl Ord for Edn {
       (Self::Bool(_), _) => Less,
       (_, Self::Bool(_)) => Greater,
 
-      (Self::Number(a), Self::Number(b)) => {
-        if a < b {
-          Less
-        } else if a > b {
-          Greater
-        } else {
-          Equal
+      (Self::Number(a), Self::Number(b)) => match (a.is_nan(), b.is_nan()) {
+        (true, true) => Equal,
+        (true, false) => Greater,
+        (false, true) => Less,
+        (false, false) => {
+          if a < b {
+            Less
+          } else if a > b {
+            Greater
+          } else {
+            Equal
+          }
         }
-      }
+      },
       (Self::Number(_), _) => Less,
       (_, Self::Number(_)) => Greater,
 
@@ -409,7 +426,7 @@ impl PartialEq for Edn {
     match (self, other) {
       (Self::Nil, Self::Nil) => true,
       (Self::Bool(a), Self::Bool(b)) => a == b,
-      (Self::Number(a), Self::Number(b)) => (a - b).abs() < f64::EPSILON,
+      (Self::Number(a), Self::Number(b)) => canonical_f64_bits(*a) == canonical_f64_bits(*b),
       (Self::Symbol(a), Self::Symbol(b)) => a == b,
       (Self::Tag(a), Self::Tag(b)) => a == b,
       (Self::Str(a), Self::Str(b)) => a == b,
@@ -529,11 +546,89 @@ impl Edn {
     }
   }
 
+  /// Maximum integer representable losslessly in IEEE-754 `f64` (`2^53 - 1`).
+  pub const MAX_SAFE_INT: i64 = (1_i64 << 53) - 1;
+
+  /// Minimum integer representable losslessly in IEEE-754 `f64` (`-(2^53 - 1)`).
+  pub const MIN_SAFE_INT: i64 = -Self::MAX_SAFE_INT;
+
+  /// Create an `Edn::Number` from an `i64` only if it fits losslessly within
+  /// the IEEE-754 safe integer range `-(2^53 - 1)..=(2^53 - 1)`.
+  pub fn from_i64_exact(n: i64) -> Result<Self, String> {
+    if !(Self::MIN_SAFE_INT..=Self::MAX_SAFE_INT).contains(&n) {
+      return Err(format!(
+        "integer {n} is outside exact IEEE-754 safe integer range {}..={}",
+        Self::MIN_SAFE_INT,
+        Self::MAX_SAFE_INT
+      ));
+    }
+    Ok(Edn::Number(n as f64))
+  }
+
+  /// Create an `Edn::Number` from a `u64` only if it fits losslessly within
+  /// the IEEE-754 safe integer range `0..=(2^53 - 1)`.
+  pub fn from_u64_exact(n: u64) -> Result<Self, String> {
+    if n > Self::MAX_SAFE_INT as u64 {
+      return Err(format!(
+        "unsigned integer {n} is outside exact IEEE-754 safe integer range 0..={}",
+        Self::MAX_SAFE_INT
+      ));
+    }
+    Ok(Edn::Number(n as f64))
+  }
+
   /// Extract the numeric value
   pub fn read_number(&self) -> Result<f64, String> {
     match self {
       Edn::Number(n) => Ok(*n),
       a => Err(format!("failed to convert to number: {a}")),
+    }
+  }
+
+  /// Extract an exact `i64` from an `Edn::Number`, rejecting non-numbers,
+  /// non-finite values, fractional values, and integers outside `-(2^53 - 1)..=(2^53 - 1)`.
+  pub fn read_i64_exact(&self) -> Result<i64, String> {
+    match self {
+      Edn::Number(n) => {
+        if !n.is_finite() {
+          return Err(format!("cannot convert non-finite number to exact i64: {n}"));
+        }
+        if n.fract() != 0.0 {
+          return Err(format!("cannot convert fractional number to exact i64: {n}"));
+        }
+        if *n < Self::MIN_SAFE_INT as f64 || *n > Self::MAX_SAFE_INT as f64 {
+          return Err(format!(
+            "number {n} is outside exact IEEE-754 safe integer range {}..={}",
+            Self::MIN_SAFE_INT,
+            Self::MAX_SAFE_INT
+          ));
+        }
+        Ok(*n as i64)
+      }
+      a => Err(format!("failed to convert to exact i64: {a}")),
+    }
+  }
+
+  /// Extract an exact `u64` from an `Edn::Number`, rejecting non-numbers,
+  /// non-finite values, negative values, fractional values, and integers above `2^53 - 1`.
+  pub fn read_u64_exact(&self) -> Result<u64, String> {
+    match self {
+      Edn::Number(n) => {
+        if !n.is_finite() {
+          return Err(format!("cannot convert non-finite number to exact u64: {n}"));
+        }
+        if n.fract() != 0.0 {
+          return Err(format!("cannot convert fractional number to exact u64: {n}"));
+        }
+        if *n < 0.0 || *n > Self::MAX_SAFE_INT as f64 {
+          return Err(format!(
+            "number {n} is outside exact IEEE-754 safe integer range 0..={}",
+            Self::MAX_SAFE_INT
+          ));
+        }
+        Ok(*n as u64)
+      }
+      a => Err(format!("failed to convert to exact u64: {a}")),
     }
   }
 

@@ -29,3 +29,9 @@ fn display_with_cjk() {
 
   assert_eq!(format!("{r}"), "([] |你好 |世界 \"|海 洋\")");
 }
+
+#[test]
+fn display_buffer() {
+  assert_eq!(format!("{}", Edn::Buffer(vec![])), "(buf)");
+  assert_eq!(format!("{}", Edn::Buffer(vec![0x00, 0x0a, 0xff])), "(buf 00 0a ff)");
+}
